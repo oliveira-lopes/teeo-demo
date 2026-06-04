@@ -1,13 +1,19 @@
+import os
+import time
+import math
+import random
+from datetime import datetime
+import zoneinfo  # Nativo do Python 3.9+ para lidar com Timezones
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from datetime import datetime, timedelta
-import random
+from dotenv import load_dotenv
 
-app = FastAPI(title="TEEO Dynamic DEMO API - Atualizada")
+load_dotenv()
 
-# Libera o CORS para que o seu frontend em React acesse os dados localmente ou via VPS
+app = FastAPI(title="TEEO Real Production & Demo Gateway")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -16,164 +22,143 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Parâmetros de conexão que descobrimos que funcionam através do túnel
-DB_PARAMS = "dbname=teeo_db user=postgres password=postgres host=127.0.0.1 port=5432"
+DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
+DB_NAME = os.getenv("DB_NAME", "teeo_db")
+DB_USER = os.getenv("DB_USER", "postgres")
+DB_PASS = os.getenv("DB_PASS", "postgres")
+DB_PORT = os.getenv("DB_PORT", "5433") # Porta do túnel SSH local
+TURBINE_ID = "6411866a-da71-4dda-a7d9-464c89bbba8e"
 
-@app.get("/api/demo/data")
-def get_demo_dashboard_data():
+# Define o fuso horário correto do Brasil para sincronizar com o Frontend
+BR_ZONE = zoneinfo.ZoneInfo("America/Sao_Paulo")
+
+def get_db_connection():
     try:
-        conn = psycopg2.connect(DB_PARAMS)
-        cursor = conn.cursor(cursor_factory=RealDictCursor)
-        
-        # Busca os registros do banco de dados
-        cursor.execute("""
-            SELECT 
-                timestamp, 
-                turbine_mac, 
-                power_watts, 
-                frequency_hz, 
-                energy_today_wh, 
-                energy_all_wh, 
-                battery_level_percent, 
-                status, 
-                wind_speed_ms, 
-                rpm
-            FROM eolic_metrics_demo 
-            ORDER BY timestamp ASC LIMIT 150;
-        """)
-        db_rows = cursor.fetchall()
-        
-        sensor_history = []
-        
-        # TRANSFORMAÇÃO: Converte cada linha do banco no formato duplo do simulador (JSON)
-        for row in db_rows:
-            # Formata o timestamp para string
-            ts_str = row['timestamp'].isoformat() if isinstance(row['timestamp'], datetime) else str(row['timestamp'])
-            
-            # 1. Cria o registro de INVERTER_DATA (Igual ao JSON do Simulador)
-            inverter_log = {
-                "timestamp": ts_str,
-                "turbine_mac": row['turbine_mac'] or "60BECC477994",
-                "command_type": "INVERTER_DATA",
-                "p_out_watts": int(row['power_watts']) if row['power_watts'] is not None else "",
-                "g_freq_hz": float(row['frequency_hz']) if row['frequency_hz'] is not None else "",
-                "e_today_wh": int(row['energy_today_wh']) if row['energy_today_wh'] is not None else "",
-                "e_all_wh": int(row['energy_all_wh']) if row['energy_all_wh'] is not None else "",
-                "battery_soc_percent": float(row['battery_level_percent']) if row['battery_level_percent'] is not None else "",
-                "status": row['status'] if row['status'] is not None else 1,
-                "windspeed_ms": "", # Fica vazio no inverter_data do JSON
-                "rpm": "",          # Fica vazio no inverter_data do JSON
-                "created_at": ts_str
-            }
-            
-            # 2. Cria o registro de SENSOR_DATA (Igual ao JSON do Simulador)
-            # Nota: O simulador costuma tirar os milissegundos ou atrasar sutilmente o tempo do sensor
-            sensor_ts = ts_str.split(".")[0].replace("T", " ") 
-            
-            sensor_log = {
-                "timestamp": sensor_ts,
-                "turbine_mac": row['turbine_mac'] or "60BECC477994",
-                "command_type": "SENSOR_DATA",
-                "p_out_watts": "",
-                "g_freq_hz": "",
-                "e_today_wh": "",
-                "e_all_wh": "",
-                "battery_soc_percent": "",
-                "status": "",
-                "windspeed_ms": float(row['wind_speed_ms']) if row['wind_speed_ms'] is not None else 0.0,
-                "rpm": float(row['rpm']) if row['rpm'] is not None else 0.0,
-                "created_at": ts_str
-            }
-            
-            # Adiciona os dois registros separados na lista de histórico, simulando o arquivo original
-            sensor_history.append(inverter_log)
-            sensor_history.append(sensor_log)
-            
-        # Descobre os MACs presentes para alimentar os seletores
-        distinct_turbines = list(set([row['turbine_mac'] for row in db_rows if row['turbine_mac']]))
-        if not distinct_turbines:
-            distinct_turbines = ["60BECC477994"]
-            
-        mock_parks = [{
-            "id": "park-demo-01",
-            "name": "Parque Eólico Demo - Ceará"
-        }]
-        
-        mock_turbines = [{
-            "id": str(t_id),
-            "name": f"Turbina Real ({t_id})" if t_id == "60BECC477994" else f"Turbina Simulada",
-            "model": "TEEO-X100",
-            "park_id": "park-demo-01",
-            "created_at": datetime.now().isoformat()
-        } for t_id in distinct_turbines]
-        
-        mock_alerts = [{
-            "id": "alert-1",
-            "message": "Dados convertidos para o formato original do simulador com sucesso.",
-            "severity": "success" if sensor_history else "info",
-            "triggered_at": datetime.now().isoformat(),
-            "turbine_id": distinct_turbines[0]
-        }]
-        
-        cursor.close()
-        conn.close()
-        
-        return {
-            "parks": mock_parks,
-            "turbines": mock_turbines,
-            "alerts": mock_alerts,
-            "sensor_history": sensor_history # Agora contém o array alternado identico ao JSON
-        }
-        
+        return psycopg2.connect(
+            host=DB_HOST, database=DB_NAME, user=DB_USER, password=DB_PASS, port=DB_PORT,
+            cursor_factory=RealDictCursor
+        )
     except Exception as e:
-        return {
-            "parks": [], "turbines": [], "alerts": [], "sensor_history": [],
-            "error": str(e)
-        }
+        print(f"Erro na conexão PostgreSQL: {e}")
+        return None
 
-# ROTA INVISÍVEL MOCK: Alimenta o banco de dados sem precisar do simulador do sistema!
-@app.post("/api/demo/mock")
-def generate_mock_data(count: int = 50):
+@app.get("/api/telemetry/history")
+def get_telemetry_history():
+    """Consome o banco e gera o payload duplicado esperado pelo front (INVERTER_DATA e SENSOR_DATA)."""
+    conn = get_db_connection()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Database connection missing")
     try:
-        conn = psycopg2.connect(DB_PARAMS)
-        cursor = conn.cursor()
-        
-        base_time = datetime.now() - timedelta(minutes=count)
-        mac_real = "B4E62D699438"
-        
-        # Simulando dados eólicos realistas sequenciais
-        energia_acumulada_hoje = 1500.0
-        
-        for i in range(count):
-            current_time = base_time + timedelta(minutes=i)
-            wind = round(random.uniform(5.0, 14.0), 2)  # vento entre 5 e 14 m/s
-            rpm = round(wind * 12.5, 1)
-            power = round((wind ** 3) * 0.45, 2)  # fórmula física aproximada de potência eólica
-            forecast = round(power * random.uniform(0.96, 1.04), 2) # SARIMAX simulado flutuando perto do real
-            bateria = max(0.0, min(100.0, 85.0 - (i * 0.1))) # bateria descarregando devagar
-            energia_acumulada_hoje += (power / 60.0) # adiciona wh gerado nesse minuto
+        with conn.cursor() as cur:
+            # Query limpa trazendo os dados das tabelas oficiais casadas
+            cur.execute("""
+                SELECT 
+                    i.timestamp,
+                    i.turbine_id,
+                    i.p_out as p_out_watts,
+                    i.battery_soc as battery_soc_percent,
+                    i.e_today as e_today_wh,
+                    COALESCE(s.windspeed_ref, 0.0) as windspeed_ms,
+                    COALESCE(s.rpm, 0.0) as rpm,
+                    COALESCE(s.power_pred_sarimax, 0.0) as sarimax_forecast_watts
+                FROM inverter_readings i
+                LEFT JOIN sensor_data s ON 
+                    s.turbine_id = i.turbine_id 
+                    AND abs(extract(epoch from i.timestamp) - extract(epoch from s.timestamp)) < 30
+                ORDER BY i.timestamp DESC
+                LIMIT 40;
+            """)
+            rows = cur.fetchall()
             
-            cursor.execute("""
-                INSERT INTO eolic_metrics_demo (
-                    timestamp, turbine_mac, power_watts, frequency_hz, 
-                    energy_today_wh, energy_all_wh, battery_level_percent, 
-                    status, wind_speed_ms, rpm, sarimax_forecast_watts
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
-            """, (
-                current_time, mac_real, power, 60.0, 
-                energia_acumulada_hoje, 450000.0 + energia_acumulada_hoje,
-                bateria, 1, wind, rpm, forecast
-            ))
+            formatted_history = []
             
-        conn.commit()
-        cursor.close()
-        conn.close()
-        return {"status": "success", "message": f"Injetadas {count} linhas de dados eólicos históricos no banco para teste!"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+            for r in rows:
+                if not r['timestamp']:
+                    continue
+                    
+                iso_time = r['timestamp'].astimezone(BR_ZONE).isoformat()
+                
+                # 1. Cria o objeto elétrico que o Front espera no bloco INVERTER_DATA
+                inverter_packet = {
+                    "timestamp": iso_time,
+                    "command_type": "INVERTER_DATA",
+                    "turbine_id": r["turbine_id"],
+                    "p_out_watts": r["p_out_watts"],
+                    "battery_soc_percent": r["battery_soc_percent"],
+                    "e_today_wh": r["e_today_wh"],
+                    "sarimax_forecast_watts": r["sarimax_forecast_watts"]
+                }
+                
+                # 2. Cria o objeto climático que o Front espera no bloco SENSOR_DATA
+                sensor_packet = {
+                    "timestamp": iso_time,
+                    "command_type": "SENSOR_DATA",
+                    "turbine_id": r["turbine_id"],
+                    "windspeed_ms": r["windspeed_ms"],
+                    "rpm": r["rpm"],
+                    "sarimax_forecast_watts": r["sarimax_forecast_watts"]
+                }
+                
+                # Injeta os dois no histórico (o Front vai processar ambos no mesmo timestamp)
+                formatted_history.append(inverter_packet)
+                formatted_history.append(sensor_packet)
 
-if __name__ == "__main__":
-    import uvicorn
-    # Roda a API localmente na porta 8005
-    print("🔋 Iniciando Servidor de API Backend da DEMO...")
-    uvicorn.run(app, host="127.0.0.1", port=8005)
+            # Retorna mantendo a ordenação cronológica exigida pelo gráfico
+            return {"sensor_history": list(reversed(formatted_history))}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+@app.post("/api/telemetry/simulator")
+def run_telemetry_simulator(records: int = 20):
+    """Insere dados simulados nas tabelas oficiais com carimbo de hora do Brasil (GMT-3)."""
+    conn = get_db_connection()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Database unreachable")
+    
+    try:
+        with conn.cursor() as cur:
+            # Limpa dados anteriores para evitar misturar fusos horários conflitantes na DEMO
+            cur.execute("TRUNCATE TABLE inverter_readings, sensor_data, predictions CASCADE;")
+            
+            # Base de tempo calculada a partir do momento atual do Brasil
+            now_br = datetime.now(BR_ZONE)
+            base_timestamp = int(now_br.timestamp()) - (records * 10)
+            
+            # Ajustando escalas: Se seu front espera kWh, vamos gerar números maiores de Wh para fazer sentido
+            accumulated_energy = 12500.0  # 12.5 kWh iniciais
+            battery_soc = 45.0  # 45% (se o front pedir de 0 a 1, mude para 0.45)
+            
+            for i in range(records):
+                # Incrementa de 10 em 10 segundos anexando a timezone brasileira
+                timestamp = datetime.fromtimestamp(base_timestamp + (i * 10), tz=BR_ZONE)
+                
+                # Física geradora
+                wind = round(7.2 + math.sin(i * 0.2) * 2.5 + random.uniform(-0.3, 0.3), 1)
+                rpm = round(wind * 140.5 + random.uniform(-10, 10), 1) if wind > 3.0 else 0.0
+                power = round(max(0.0, (wind ** 3) * 1.2 + random.uniform(-20, 20)), 1) if wind > 3.5 else 0.0
+                
+                # Simulação incremental coerente
+                battery_soc = min(100.0, round(battery_soc + (power * 0.002), 1))
+                accumulated_energy += round(power * (10 / 3600), 2)
+                
+                # 1. Inserção Inversor
+                cur.execute("""
+                    INSERT INTO inverter_readings (timestamp, p_out, g_freq, e_today, e_all, topic, turbine_id, battery_soc)
+                    VALUES (%s, %s, 60, %s, 150, 'dev/teeo/demo/inverter', %s, %s);
+                """, (timestamp, power, accumulated_energy, TURBINE_ID, battery_soc))
+                
+                # 2. Inserção Sensores Climáticos
+                cur.execute("""
+                    INSERT INTO sensor_data (timestamp, windspeed_ref, rpm, turbine_id)
+                    VALUES (%s, %s, %s, %s);
+                """, (timestamp, wind, rpm, TURBINE_ID))
+                
+            conn.commit()
+            return {"status": "success", "inserted_records": records, "timezone": "America/Sao_Paulo"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
