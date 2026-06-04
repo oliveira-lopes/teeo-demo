@@ -1,0 +1,18 @@
+version: '3.8'
+
+services:
+  teeo_demo_backend:
+    build: ../teeo-demo-backend # Caminho para a pasta do backend
+    container_name: teeo_demo_backend
+    ports:
+      - "8005:8005"
+    restart: always
+
+  teeo_demo_frontend:
+    build: ../teeo-demo-frontend # Caminho para a pasta do frontend
+    container_name: teeo_demo_frontend
+    ports:
+      - "8085:80"
+    restart: always
+    depends_on:
+      - teeo_demo_backend
