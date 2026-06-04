@@ -1,7 +1,11 @@
+# Ambientes virtuais e dependências
 node_modules/
 .venv/
-venv/
 __pycache__/
+
+# Arquivos de configuração sensíveis (NUNCA COMMITAR)
 .env
-dist/
-.DS_Store
+.env.local
+.env.production
+*.pem
+*.key
